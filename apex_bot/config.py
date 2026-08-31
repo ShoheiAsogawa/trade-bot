@@ -50,6 +50,65 @@ SYMBOLS: dict[str, SymbolSpec] = {s.name: s for s in (XAUUSD, USDJPY)}
 
 
 @dataclass(frozen=True)
+class RebateModel:
+    """Partner/IB cashback (TariTali-style). Rates are CONFIGURED, not scraped.
+
+    kind:
+      - "spread_pct": rebate = spread_rebate_pct * round-trip spread (Standard/Pro)
+      - "usd_per_lot": rebate = usd_per_lot USD round-turn (Zero/Raw)
+    harvest_slippage_buffer_usd is extra USD/lot required on top of modeled
+    round-trip cost before rebate_harvest will take a trade.
+    """
+
+    kind: str = "spread_pct"  # "spread_pct" | "usd_per_lot"
+    spread_rebate_pct: float = 0.40
+    usd_per_lot: float = 0.0
+    harvest_slippage_buffer_usd: float = 0.0
+
+
+# Default IB rates — verify against the actual partner dashboard.
+# Standard 40% of spread matches the repo's existing Exness Standard cost model.
+REBATE_STANDARD = RebateModel(kind="spread_pct", spread_rebate_pct=0.40)
+REBATE_PRO = RebateModel(kind="spread_pct", spread_rebate_pct=0.40)
+# Zero/Raw: per-lot cashback. Placeholder is deliberately below a typical gold
+# Zero commission so the structural "rebate < commission" case is explicit.
+REBATE_ZERO = RebateModel(kind="usd_per_lot", usd_per_lot=8.0, spread_rebate_pct=0.0)
+
+# Pro/Zero XAUUSD placeholders. Standard is the user-reported 0.24. Replace
+# Pro/Zero spread+commission with the values on your contract specification.
+XAUUSD_PRO = replace(XAUUSD, typical_spread=0.13, slippage=0.03)
+XAUUSD_ZERO = replace(XAUUSD, typical_spread=0.03, slippage=0.02, commission_per_lot=20.0)
+USDJPY_PRO = replace(USDJPY, typical_spread=0.006, slippage=0.002)
+USDJPY_ZERO = replace(USDJPY, typical_spread=0.001, slippage=0.001, commission_per_lot=7.0)
+
+ACCOUNT_SPECS: dict[str, dict[str, SymbolSpec]] = {
+    "standard": {"XAUUSD": XAUUSD, "USDJPY": USDJPY},
+    "pro": {"XAUUSD": XAUUSD_PRO, "USDJPY": USDJPY_PRO},
+    "zero": {"XAUUSD": XAUUSD_ZERO, "USDJPY": USDJPY_ZERO},
+}
+REBATES: dict[str, RebateModel] = {
+    "standard": REBATE_STANDARD,
+    "pro": REBATE_PRO,
+    "zero": REBATE_ZERO,
+}
+ACCOUNT_TYPES = tuple(ACCOUNT_SPECS)
+
+
+def spec_for(symbol: str, account_type: str = "standard") -> SymbolSpec:
+    try:
+        return ACCOUNT_SPECS[account_type][symbol]
+    except KeyError as e:
+        raise ValueError(f"unknown account_type/symbol: {account_type}/{symbol}") from e
+
+
+def rebate_for(account_type: str = "standard") -> RebateModel:
+    try:
+        return REBATES[account_type]
+    except KeyError as e:
+        raise ValueError(f"unknown account_type: {account_type}") from e
+
+
+@dataclass(frozen=True)
 class StrategyParams:
     timeframe: str = "H1"
     # regime detection
@@ -112,7 +171,10 @@ class RiskParams:
 # profiles:
 # - "swing": module choice validated by walk-forward on ~2-3y of real H1/H4 data
 # - "scalp": M5 momentum-burst scalps, minutes to 1 hour hold, validated on real M5 data
+# - "rebate_harvest": same signals as scalp; backtester only fills if rebate covers cost
 def default_params(symbol: str, profile: str = "scalp") -> StrategyParams:
+    if profile == "rebate_harvest":
+        return default_params(symbol, "scalp")
     if profile == "scalp":
         if symbol == "XAUUSD":
             # fade M5 breakout bursts that are overextended vs EMA100; validated on
@@ -165,12 +227,23 @@ def default_params(symbol: str, profile: str = "scalp") -> StrategyParams:
 @dataclass
 class BotConfig:
     symbols: list[str] = field(default_factory=lambda: ["XAUUSD", "USDJPY"])
-    profile: str = "scalp"             # "scalp" | "swing"
+    profile: str = "scalp"             # "scalp" | "swing" | "rebate_harvest"
+    account_type: str = "standard"     # "standard" | "pro" | "zero"
     initial_equity: float = 100_000.0
     risk: RiskParams = field(default_factory=RiskParams)
+    rebate: RebateModel | None = None  # None -> default for account_type
 
     def params_for(self, symbol: str) -> StrategyParams:
         return default_params(symbol, self.profile)
+
+    def spec_for(self, symbol: str) -> SymbolSpec:
+        return spec_for(symbol, self.account_type)
+
+    def rebate_model(self) -> RebateModel:
+        return self.rebate if self.rebate is not None else rebate_for(self.account_type)
+
+    def rebate_harvest(self) -> bool:
+        return self.profile == "rebate_harvest"
 
 
 def with_overrides(p: StrategyParams, **kw) -> StrategyParams:

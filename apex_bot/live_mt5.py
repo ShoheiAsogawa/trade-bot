@@ -16,7 +16,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from .config import BotConfig, SYMBOLS
+from .config import BotConfig
+from .rebate import format_report, harvest_qualifies
 from .strategy import Signal, compute_features, decide
 
 log = logging.getLogger("apex_bot.live")
@@ -57,6 +58,12 @@ class MT5Executor:
             )
         self.state = LiveState(day_start_equity=info.equity, peak_equity=info.equity)
         log.info("Connected: login=%s demo=%s equity=%.2f dry_run=%s", info.login, is_demo, info.equity, self.dry_run)
+        for symbol in self.config.symbols:
+            spec = self.config.spec_for(symbol)
+            tick = mt5.symbol_info_tick(symbol)
+            price = tick.ask if tick is not None else 0.0
+            log.info("\n%s", format_report(spec, self.config.rebate_model(), price or 1.0,
+                                           account_type=self.config.account_type))
 
     def _bars(self, symbol: str, timeframe: str, n: int = 800) -> pd.DataFrame:
         mt5 = self.mt5
@@ -88,7 +95,7 @@ class MT5Executor:
         from .backtest import size_position
 
         info = self.mt5.account_info()
-        return size_position(info.equity, stop_distance, SYMBOLS[symbol], price, self.config.risk)
+        return size_position(info.equity, stop_distance, self.config.spec_for(symbol), price, self.config.risk)
 
     def _send(self, symbol: str, signal: Signal, lots: float, stop_distance: float,
               tp_distance: float, module: str) -> None:
@@ -198,6 +205,15 @@ class MT5Executor:
             if d.signal is Signal.NONE:
                 continue
             tick = self.mt5.symbol_info_tick(symbol)
+            if self.config.rebate_harvest():
+                spec = self.config.spec_for(symbol)
+                if not harvest_qualifies(spec, self.config.rebate_model(), tick.ask):
+                    log.info(
+                        "rebate_harvest: skip %s — modeled rebate does not cover "
+                        "round-trip cost + slippage buffer",
+                        symbol,
+                    )
+                    continue
             lots = self._lots_for(symbol, d.stop_distance, tick.ask)
             if lots > 0:
                 log.info("Signal %s on %s (%s), lots=%.2f", d.signal.name, symbol, d.reason, lots)
